@@ -1,0 +1,63 @@
+name: Release
+
+# Publishes the release that release.json names, from the protected `release`
+# branch only: each app's listing archive goes to the catalog registry, then
+# the release manifest goes to the delivery hub with this workflow's OIDC
+# token, and the hub proposes it to each fleet record that follows
+# partner-test-apps. The only secret is ATLAS_PACKAGES_TOKEN, which installs
+# the @atlas packages. Running it again by hand on `release` publishes the
+# same release again: pushed archives are kept, and the hub answers 200 for a
+# release it already holds.
+on:
+  push:
+    branches: [release]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.ATLAS_PACKAGES_TOKEN }}
+      - run: bun run check
+      - run: bun run test
+      - run: bun run build
+      - run: bun scripts/pack.ts --registry "$REGISTRY" --commit "$GITHUB_SHA"
+        env:
+          REGISTRY: ${{ vars.CATALOG_REGISTRY }}
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        with:
+          aws-region: ${{ vars.CATALOG_REGION }}
+          role-to-assume: ${{ vars.CATALOG_ROLE }}
+      - name: Listing archives
+        run: |
+          REGISTRY_PASSWORD="$(aws ecr get-login-password)" bun scripts/push.ts
+      - name: Delivery hub
+        run: |
+          token="$(curl --silent --show-error --fail \
+            --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$DELIVERY_HUB_AUDIENCE" | jq -r .value)"
+          printf 'Authorization: Bearer %s\n' "$token" | curl --silent --show-error --fail-with-body \
+            --header @- --header 'Content-Type: application/json' \
+            --data-binary @out/release.json "$DELIVERY_HUB_URL/v1/releases"
+        env:
+          DELIVERY_HUB_URL: ${{ vars.DELIVERY_HUB_URL }}
+          DELIVERY_HUB_AUDIENCE: ${{ vars.DELIVERY_HUB_AUDIENCE }}
